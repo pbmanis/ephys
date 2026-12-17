@@ -46,6 +46,8 @@ DEFAULT_CONFIG: dict = {
     "StereoMLRightSign": 1.0,      # +1: +X is to the right of midline
     "StereoAPAnteriorSign": 1.0,   # +1: +Y is anterior to bregma
     "StereoDVSign": 1.0,           # +1: +Z is dorsal (ventral negative/depth)
+    # --- main window [x, y, w, h]; remembered on close (None = default size) ---
+    "WindowGeometry": None,
     # --- shared ----------------------------------------------------------
     "CacheDir": "~/.cache/cn_alignment",
     "DefaultAtlas": "Muniak",
@@ -98,6 +100,34 @@ def save_user_config(prefs: dict) -> None:
         configfile.writeConfigFile(prefs, str(path))
     except Exception as exc:  # noqa: BLE001
         cprint("y", f"cn_alignment: could not write {path!s}: {exc}")
+
+
+# Claude added 2026-11-13: dataset paths for the mosaic browser come from the project's experiment
+# configuration (never from ephys); get_configuration checks rawdatapath and atlasoutputpath.
+def experiment_mosaic_paths(experiment_config, dataset=None) -> tuple:
+    """(raw data root, atlasoutputpath) for ``dataset`` in a project experiment configuration.
+
+    The raw root is ``rawdatapath / directory``, as elsewhere in ephys. Returns (None, None)
+    when no configuration file is given. ``dataset`` may be omitted if the file has only one.
+    """
+    if experiment_config is None:
+        return None, None
+    from ephys.tools.get_configuration import get_configuration as get_experiment_configuration
+    from ephys.tools.get_configuration import atlas_output_path   # Claude added 2026-11-14
+    datasets, experiments = get_experiment_configuration(experiment_config, check_completeness=False)
+    if dataset is None:
+        if len(datasets) != 1:
+            raise ValueError(f"--dataset is required; choose one of {datasets}")
+        dataset = datasets[0]
+    if dataset not in experiments:
+        raise ValueError(f"Dataset '{dataset}' not found; choose one of {datasets}")
+    exp = experiments[dataset]
+    directory = exp.get("directory")
+    rawroot = Path(exp["rawdatapath"], directory) if directory not in (None, "", "None") \
+        else Path(exp["rawdatapath"])
+    # return rawroot, exp["atlasoutputpath"]
+    # Claude fixed 2026-11-14: atlas_output_directory is a folder under analyzeddatapath/directory
+    return rawroot, atlas_output_path(exp)
 
 
 def resolve_root(cfg: dict, key: str) -> Optional[Path]:

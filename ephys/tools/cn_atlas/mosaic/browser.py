@@ -23,8 +23,10 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from .. import session_store
 from .alignment import AlignmentController
 from .history import History
+from .measure import MeasureTools   # Claude added 2026-12-07
 from .reader import AssembledMosaic, MosaicReader, find_mosaic_files
 
 # acq4 day directory: 2025.01.10_000
@@ -53,7 +55,11 @@ def _robust_levels(img: np.ndarray) -> tuple:
 class MosaicBrowserWindow(QtWidgets.QMainWindow):
     """File reader + assembled-mosaic display."""
 
-    def __init__(self, on_mosaic_selected=None, parent=None):
+    # def __init__(self, on_mosaic_selected=None, parent=None):
+    # Claude added 2026-11-13: rawdatapath/atlasoutputpath come from the experiment configuration
+    # (get_configuration); both are needed to find the aligned.mosaic files for a day.
+    def __init__(self, on_mosaic_selected=None, parent=None,
+                 rawdatapath=None, atlasoutputpath=None):
         super().__init__(parent)
         self.setWindowTitle("Mosaic Importer — file reader")
         self.resize(1200, 820)
@@ -62,6 +68,8 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
         self.history = History.load()
         self.on_mosaic_selected = on_mosaic_selected
         self.day_dir: Optional[Path] = None
+        self.rawdatapath = rawdatapath
+        self.atlasoutputpath = atlasoutputpath
         self.mosaics: list[Path] = []
         self.current: Optional[AssembledMosaic] = None
         self._overlay_items: list = []
@@ -142,6 +150,12 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
         cb.addWidget(self.alignment.controls)
         lv.addWidget(self.controls_box)
 
+        # # Claude added 2026-12-07: add a measuring ruler to the 2D view (right-click it to remove)
+        # self.ruler_btn = QtWidgets.QPushButton("Add ruler (measure dx, dy)")
+        # self.ruler_btn.clicked.connect(lambda: self.measure.add_ruler())
+        # lv.addWidget(self.ruler_btn)
+        # Claude changed 2026-12-07: ruler button moved to the title row of the 2D view (left panel is too tall)
+
         self.status = QtWidgets.QLabel("Pick a day directory to begin.")
         self.status.setWordWrap(True)
         lv.addWidget(self.status)
@@ -153,7 +167,23 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
         self.vb = self.glw.addViewBox(lockAspect=True, invertY=True)
         self.vb.setMenuEnabled(True)
         self.title_label = pg.LabelItem(justify="left")
-        self.glw.addItem(self.title_label, row=1, col=0)
+        # self.glw.addItem(self.title_label, row=1, col=0)
+        # Claude changed 2026-12-07: the title row also holds the "Add ruler" button (right end)
+        title_row = self.glw.addLayout(row=1, col=0)
+        title_row.addItem(self.title_label, row=0, col=0)
+        self.ruler_btn = QtWidgets.QPushButton("Add ruler")
+        self.ruler_btn.setToolTip("Add a measuring ruler to the view (right-click a ruler to remove it)")
+        self.ruler_btn.clicked.connect(lambda: self.measure.add_ruler())
+        ruler_proxy = QtWidgets.QGraphicsProxyWidget()
+        ruler_proxy.setWidget(self.ruler_btn)
+        title_row.addItem(ruler_proxy, row=0, col=1)
+        # Claude fixed 2026-12-07: keep the title row one line tall so the view keeps the height
+        self.ruler_btn.setFixedWidth(self.ruler_btn.sizeHint().width())
+        title_row.setMaximumHeight(self.ruler_btn.sizeHint().height() + 6)
+        # Claude added 2026-12-07: measurement aids — scale bar, cursor x/y and rulers (µm)
+        self.coord_label = pg.LabelItem(justify="right")
+        self.glw.addItem(self.coord_label, row=2, col=0)
+        self.measure = MeasureTools(self.vb, self.coord_label)
 
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.addTab(self.glw, "Assembly (2D)")
@@ -191,16 +221,29 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
                 "searching it anyway.")
         self.day_dir = day
         self.day_label.setText(str(day))
-        self.mosaics = find_mosaic_files(day)
+        # self.mosaics = find_mosaic_files(day)
+        # Claude added 2026-11-13: also list the aligned.mosaic files from the dataset's atlas output folder
+        self.mosaics = find_mosaic_files(day, self.rawdatapath, self.atlasoutputpath)
         self.mosaic_list.blockSignals(True)
         self.mosaic_list.clear()
         for mf in self.mosaics:
             # show the path relative to the day dir (slice/cell/name)
+            # try:
+            #     rel = mf.relative_to(day)
+            # except ValueError:
+            #     rel = mf.name
+            # self.mosaic_list.addItem(str(rel))
+            # Claude added 2026-11-13: aligned mosaics are outside the day dir; label them by atlas path
             try:
-                rel = mf.relative_to(day)
+                label = str(mf.relative_to(day))
             except ValueError:
-                rel = mf.name
-            self.mosaic_list.addItem(str(rel))
+                try:
+                    label = f"[aligned] {mf.relative_to(Path(self.atlasoutputpath))}"
+                except (TypeError, ValueError):
+                    label = mf.name
+            item = QtWidgets.QListWidgetItem(label)
+            item.setToolTip(str(mf))
+            self.mosaic_list.addItem(item)
         self.mosaic_list.blockSignals(False)
         if push_recent:
             self.history.add_day(day)
@@ -291,10 +334,13 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
         else:
             self.image_warn.setText("")
 
-    def _apply_image_change(self):
+    # def _apply_image_change(self):
+    # Claude changed 2026-12-07: image include/exclude keeps the current zoom unless fit_view is set
+    def _apply_image_change(self, fit_view: bool = False):
         if self.current is None:
             return
-        self._render(self.current)
+        # self._render(self.current)
+        self._render(self.current, fit_view=fit_view)
         self._update_image_warning(self.current)
         self.alignment.invalidate_asm(self.current)
 
@@ -317,7 +363,71 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
             t.include = t.visible
         if self.current is not None:
             self._populate_image_list(self.current)
-            self._apply_image_change()
+            # self._apply_image_change()
+            self._apply_image_change(fit_view=True)   # Claude changed 2026-12-07: Mosaic-visible also resets the view
+
+    # -- session save / restore ---------------------------------------------
+    def session_state(self) -> Optional[dict]:
+        """Mosaic-importer state for the session file: every mosaic file under the
+        day (relative paths), the displayed mosaic + its image selection, and the
+        slice stack (each slice points at its own mosaic file)."""
+        if self.day_dir is None:
+            return None
+        day = self.day_dir
+        stack = self.alignment.state()
+        for rec in stack["entries"]:
+            rec["mosaic"] = session_store.rel_path(rec["mosaic"], day)
+        cur = self.current
+        return {
+            "day_dir": str(day),
+            "mosaic_files": [session_store.rel_path(m, day) for m in self.mosaics],
+            "current_mosaic": (None if cur is None
+                               else session_store.rel_path(cur.path, day)),
+            "current_excluded_images": ([] if cur is None else
+                                        [t.name for t in cur.tiles if not t.include]),
+            "tab": self.tabs.currentIndex(),
+            "stack": stack,
+        }
+
+    def restore_session_state(self, st: dict, day_dir: Path) -> str:
+        """Re-apply ``session_state()`` output, resolving mosaic paths against
+        ``day_dir`` (the folder holding the session file). Returns a status line."""
+        if not st:
+            return "no mosaic information in the session"
+        self.load_day(Path(day_dir))
+        by_path = {}
+
+        def load_asm(rel):
+            if rel is None:
+                return None
+            path = session_store.abs_path(rel, day_dir)
+            if path not in by_path:
+                try:
+                    by_path[path] = self.reader.read(path)
+                except Exception:  # noqa: BLE001 - missing/unreadable mosaic
+                    by_path[path] = None
+            return by_path[path]
+
+        cur = st.get("current_mosaic")
+        if cur is not None:
+            cur_path = session_store.abs_path(cur, day_dir)
+            if cur_path in self.mosaics:
+                self.mosaic_list.setCurrentRow(self.mosaics.index(cur_path))
+            if self.current is not None:
+                skip = set(st.get("current_excluded_images", []))
+                for t in self.current.tiles:
+                    t.include = t.name not in skip
+                self._populate_image_list(self.current)
+                self._render(self.current)
+        stack = st.get("stack") or {}
+        n = self.alignment.restore(stack, load_asm)
+        missing = len(stack.get("entries", [])) - n
+        if 0 <= st.get("tab", 0) < self.tabs.count():
+            self.tabs.setCurrentIndex(int(st.get("tab", 0)))
+        msg = f"restored {n} slice(s)"
+        if missing > 0:
+            msg += f"; {missing} mosaic(s) could not be found/read"
+        return msg
 
     # -- bulk mosaic access for the alignment controller --------------------
     def _read_paths(self, paths) -> list:
@@ -349,7 +459,9 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
         c = tile.corners_world()
         return (c[:, 0].max() - c[:, 0].min()) * (c[:, 1].max() - c[:, 1].min())
 
-    def _render(self, asm: AssembledMosaic):
+    # def _render(self, asm: AssembledMosaic):
+    # Claude changed 2026-12-07: fit_view=False keeps the user's zoom (image include/exclude changes)
+    def _render(self, asm: AssembledMosaic, fit_view: bool = True):
         self._clear_view()
         gray = np.repeat(np.arange(256, dtype=np.ubyte)[:, None], 3, axis=1)
         # Assemble ALL tiles (the acq4 ``visible`` flag is just the editor's last
@@ -368,7 +480,8 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
             self._overlay_items.append(img)
         self._render_overlays(asm)
         ext = asm.extent()
-        if ext is not None:
+        # if ext is not None:
+        if fit_view and ext is not None:
             self.vb.setRange(QtCore.QRectF(ext[0], ext[2], ext[1] - ext[0],
                                            ext[3] - ext[2]), padding=0.08)
         self.title_label.setText(
@@ -419,8 +532,18 @@ class MosaicBrowserWindow(QtWidgets.QMainWindow):
 
 
 def main(argv=None) -> int:
+    # Claude added 2026-11-13: --experiment/--dataset supply the paths for the aligned.mosaic files
+    import argparse
+    from ephys.tools.cn_atlas.config import experiment_mosaic_paths
+    parser = argparse.ArgumentParser(description="Mosaic importer")
+    parser.add_argument("--experiment", default=None,
+                        help="project experiment configuration file (for aligned.mosaic paths)")
+    parser.add_argument("--dataset", default=None, help="dataset name in --experiment")
+    args = parser.parse_args(argv)
+    rawroot, atlasout = experiment_mosaic_paths(args.experiment, args.dataset)
     app = pg.mkQApp("Mosaic Importer")
-    win = MosaicBrowserWindow()
+    # win = MosaicBrowserWindow()
+    win = MosaicBrowserWindow(rawdatapath=rawroot, atlasoutputpath=atlasout)
     win.show()
     app.exec()
     return 0

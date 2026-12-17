@@ -85,11 +85,27 @@ class StepSlider(QtWidgets.QSlider):
         super().__init__(QtCore.Qt.Orientation.Horizontal, parent)
         self.setStyleSheet(_HANDLE_QSS)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        # Claude added 2026-10-28: optional absolute (fine, medium, coarse) key
+        # steps in slider units: Arrow, Cmd/Ctrl+Arrow, Shift+Arrow.
+        self.key_steps = None
 
     def keyPressEvent(self, ev):  # noqa: N802 - Qt signature
         key = ev.key()
         dec = key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Down)
         inc = key in (QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Up)
+        if (dec or inc) and self.key_steps is not None:
+            fine, medium, coarse = self.key_steps
+            mods = ev.modifiers()
+            if mods & (QtCore.Qt.KeyboardModifier.ControlModifier
+                       | QtCore.Qt.KeyboardModifier.MetaModifier):
+                step = medium       # Cmd on macOS (Qt maps it to Control)
+            elif mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
+                step = coarse
+            else:
+                step = fine
+            self.setValue(self.value() + step * (1 if inc else -1))
+            ev.accept()
+            return
         if dec or inc:
             mods = ev.modifiers()
             if mods & QtCore.Qt.KeyboardModifier.AltModifier:

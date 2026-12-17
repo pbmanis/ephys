@@ -8,6 +8,7 @@ landmarks, drawn on the current plate and stored in 3D world coordinates.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Optional
 
 import numpy as np
@@ -46,6 +47,18 @@ def _dist_to_poly(p: np.ndarray, poly: np.ndarray) -> float:
     return float(np.sqrt(np.min(np.sum((p - proj) ** 2, axis=1))))
 
 
+class _GTPolyLineROI(pg.PolyLineROI):
+    """Ground-truth contour with enlarged vertex handles (pyqtgraph default is 5),
+    which are easier to grab with the mouse. Claude added 2026-10-28."""
+
+    HANDLE_SIZE = 10
+
+    def addHandle(self, info, index=None):  # noqa: N802 - pyqtgraph signature
+        # ROI.__init__ sets an instance ``handleSize`` (5), so override it per call
+        self.handleSize = self.HANDLE_SIZE
+        return super().addHandle(info, index=index)
+
+
 class SectionPlate(QtWidgets.QWidget):
     """A 2D atlas plate linked to a Section, with ground-truth annotation."""
 
@@ -72,6 +85,10 @@ class SectionPlate(QtWidgets.QWidget):
             pen=pg.mkPen((255, 80, 80), width=1), antialias=True, connect="finite")
         self.gt_landmarks = pg.ScatterPlotItem(
             size=11, symbol="x", pen=pg.mkPen((255, 255, 0), width=2), brush=None)
+        # Claude added 2026-10-28: ring around the landmark chosen in "Delete landmark".
+        self.landmark_highlight = pg.ScatterPlotItem(
+            size=30, symbol="o", pen=pg.mkPen((255, 60, 60), width=3), brush=None)
+        self.landmark_highlight.setZValue(98)
         # Claude added 2026-10-22: saved alignment picks near the plane (green +).
         self.picked_markers = pg.ScatterPlotItem(
             size=13, symbol="+", pen=pg.mkPen((0, 255, 140), width=2), brush=None)
@@ -110,6 +127,7 @@ class SectionPlate(QtWidgets.QWidget):
         self.vb.addItem(self.img)
         self.vb.addItem(self.outline_curve)
         self.vb.addItem(self.gt_landmarks)
+        self.vb.addItem(self.landmark_highlight)
         self.vb.addItem(self.picked_markers)
         self.vb.addItem(self._draw_item)
         self.vb.addItem(self._sel_marker)
@@ -158,6 +176,10 @@ class SectionPlate(QtWidgets.QWidget):
         self._sel = None                # (roi, region, cid, idx) selected vertex
         self._active = None             # (roi, region, cid) highlighted, movable contour
         self._moving = None             # drag-move state while translating a contour
+        self._stroke = None             # press/drag state while drawing a contour
+        self._swallow_release = False   # eat the release that ends a draw gesture
+        self._no_pick_until = 0.0       # suppress alignment picks just after drawing
+        self._draw_start = None         # marker on the first vertex of a contour
 
         # section-line tool: two points that define an oblique reslice (plane
         # perpendicular to the line). Each point carries its own position along
@@ -180,7 +202,7 @@ class SectionPlate(QtWidgets.QWidget):
         self.on_contour_edited = None   # (region, cid, world_points)
         self.on_landmark_placed = None  # (world_point)
         self.on_section_line_changed = None  # (world_p0, world_p1) or (None, None)
-        self.on_point_picked = None     # (world_point): plain left-click alignment pick
+        self.on_point_picked = None     # (world_point): Option/Alt-click alignment pick
 
         self.glw.scene().sigMouseMoved.connect(self._on_hover)
         self.glw.scene().sigMouseClicked.connect(self._on_click)
@@ -372,7 +394,7 @@ class SectionPlate(QtWidgets.QWidget):
                 pts = np.array(c["points"])
                 if section_mod.descriptor_matches(self._section, c.get("section", {})):
                     uv, _ = section_mod.world_to_plane(self._section, pts)
-                    roi = pg.PolyLineROI(uv.tolist(), closed=True,
+                    roi = _GTPolyLineROI(uv.tolist(), closed=True,
                                          pen=pg.mkPen(col, width=2))
                     roi.sigRegionChangeFinished.connect(
                         lambda r=roi, rg=region, cid=c["id"]: self._on_roi_changed(r, rg, cid))
@@ -406,6 +428,18 @@ class SectionPlate(QtWidgets.QWidget):
                               "pen": pg.mkPen(tuple(lm.get("color", [255, 255, 0])), width=2)})
         self.gt_landmarks.setData(spots)
 
+    def highlight_landmark(self, point) -> bool:
+        """Ring the landmark at world ``point`` (None clears). Returns True when it
+        lies within LANDMARK_TOL of the current plane, i.e. is visible on the plate."""
+        if point is None or self._section is None:
+            self.landmark_highlight.setData([])
+            return False
+        uv, dist = section_mod.world_to_plane(self._section, np.array([point], float))
+        on_plane = abs(float(dist[0])) <= self.LANDMARK_TOL
+        self.landmark_highlight.setData(
+            [{"pos": (float(uv[0, 0]), float(uv[0, 1]))}] if on_plane else [])
+        return on_plane
+
     def _roi_world(self, roi) -> np.ndarray:
         uv = np.array([[p.x(), p.y()] for p in
                        (roi.mapToView(pt) for pt in roi.getState()["points"])])
@@ -419,6 +453,12 @@ class SectionPlate(QtWidgets.QWidget):
     def eventFilter(self, obj, ev):  # noqa: N802 - Qt signature
         et = ev.type()
         ET = QtCore.QEvent.Type
+        if et == ET.GraphicsSceneMouseRelease and self._swallow_release:
+            self._swallow_release = False
+            ev.accept()
+            return True
+        if self._mode == "contour" and self._contour_event(et, ev, ET):
+            return True
         if et == ET.GraphicsSceneMousePress and self._mode is None:
             mods = ev.modifiers()
             if mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
@@ -652,6 +692,45 @@ class SectionPlate(QtWidgets.QWidget):
         if self.on_section_line_changed is not None:
             self.on_section_line_changed(None, None)
 
+    def line_state(self) -> Optional[dict]:
+        """Serializable snapshot of the section line (None if none was started)."""
+        base = self._line_section
+        if base is None:
+            return None
+        return {
+            "orientation": base.orientation,
+            "tilt_u": float(base.tilt_u), "tilt_v": float(base.tilt_v),
+            "center": [float(c) for c in base.center],
+            "points": [None if p is None else
+                       {"uv": [float(x) for x in p["uv"]], "pos": float(p["pos"])}
+                       for p in self._line_pts],
+            "mode": self._line_mode,
+        }
+
+    def restore_line(self, st: Optional[dict]):
+        """Rebuild the section line from ``line_state()`` output and report it."""
+        if not st:
+            self.clear_section_line()
+            return
+        self._cancel_draw()
+        self._clear_line_items()
+        self._line_section = section_mod.Section(
+            orientation=st["orientation"], tilt_u=st["tilt_u"], tilt_v=st["tilt_v"],
+            center=np.asarray(st["center"], float))
+        self._line_pts = [None, None]
+        for i, p in enumerate(st.get("points", [None, None])[:2]):
+            if p is None:
+                continue
+            self._line_pts[i] = {"uv": np.asarray(p["uv"], float), "pos": float(p["pos"])}
+            self._ensure_target(i)
+            t = self._line_targets[i]
+            t.blockSignals(True)
+            t.setPos(pg.Point(*self._line_pts[i]["uv"]))
+            t.blockSignals(False)
+        self._line_mode = st.get("mode")
+        self._refresh_line_display()
+        self._emit_line()
+
     def _clear_line_items(self):
         for i, t in enumerate(self._line_targets):
             if t is not None:
@@ -834,6 +913,98 @@ class SectionPlate(QtWidgets.QWidget):
         self._cancel_draw()
         self._mode = "contour"
         self._draw_region = region
+        self.glw.setFocus()
+
+    # Claude added 2026-10-28: contour drawing. Click adds a vertex; press-and-drag
+    # draws freehand (a drag that starts a fresh contour closes on release);
+    # double-click, right-click, Enter, or a click on the first vertex closes;
+    # Backspace removes the last vertex; Esc cancels. Panning is suppressed while
+    # drawing (zoom with the wheel).
+    _DRAG_PX = 4.0      # movement before a press becomes a freehand stroke
+    _STEP_PX = 6.0      # spacing between freehand vertices
+    _CLOSE_PX = 10.0    # click this close to the first vertex to close
+
+    @staticmethod
+    def _pxdist(a, b) -> float:
+        return float(np.hypot(a.x() - b.x(), a.y() - b.y()))
+
+    def _add_draw_point(self, scene_pos):
+        pt = self.vb.mapSceneToView(scene_pos)
+        self._draw_pts.append([pt.x(), pt.y()])
+        self._update_draw()
+
+    def _update_draw(self, cursor=None):
+        pts = list(self._draw_pts)
+        if cursor is not None and pts:
+            pts.append(cursor)
+        if pts:
+            arr = np.array(pts)
+            self._draw_item.setData(arr[:, 0], arr[:, 1])
+        else:
+            self._draw_item.setData([], [])
+        if self._draw_start is None:
+            self._draw_start = pg.ScatterPlotItem(
+                size=10, symbol="o", pen=pg.mkPen((255, 255, 255), width=2), brush=None)
+            self._draw_start.setZValue(90)
+            self.vb.addItem(self._draw_start)
+        self._draw_start.setData([{"pos": tuple(self._draw_pts[0])}] if self._draw_pts else [])
+
+    def _contour_event(self, et, ev, ET) -> bool:
+        left = QtCore.Qt.MouseButton.LeftButton
+        if et == ET.KeyPress:
+            key = ev.key()
+            if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+                self.finish_contour()
+            elif key == QtCore.Qt.Key.Key_Escape:
+                self._cancel_draw()
+            elif key in (QtCore.Qt.Key.Key_Backspace, QtCore.Qt.Key.Key_Delete):
+                if self._draw_pts:
+                    self._draw_pts.pop()
+                    self._update_draw()
+            else:
+                return False
+            return True
+        if et == ET.GraphicsSceneMousePress:
+            if ev.button() == QtCore.Qt.MouseButton.RightButton:
+                self._swallow_release = True
+                self.finish_contour()
+            elif ev.button() == left:
+                self._stroke = {"press": ev.scenePos(), "last": ev.scenePos(),
+                                "free": False, "fresh": not self._draw_pts}
+            else:
+                return False
+            ev.accept()
+            return True
+        if et == ET.GraphicsSceneMouseDoubleClick:
+            self._swallow_release = True
+            self.finish_contour()
+            ev.accept()
+            return True
+        st = self._stroke
+        if et == ET.GraphicsSceneMouseMove and st is not None and (ev.buttons() & left):
+            p = ev.scenePos()
+            if not st["free"] and self._pxdist(p, st["press"]) > self._DRAG_PX:
+                st["free"] = True
+                self._add_draw_point(st["press"])
+            if st["free"] and self._pxdist(p, st["last"]) >= self._STEP_PX:
+                self._add_draw_point(p)
+                st["last"] = p
+            ev.accept()
+            return True
+        if et == ET.GraphicsSceneMouseRelease and st is not None:
+            self._stroke = None
+            if st["free"]:
+                if st["fresh"]:          # a single lasso gesture closes the contour
+                    self.finish_contour()
+            elif (len(self._draw_pts) >= 3 and self._pxdist(
+                    st["press"], self.vb.mapViewToScene(
+                        pg.Point(*self._draw_pts[0]))) <= self._CLOSE_PX):
+                self.finish_contour()
+            else:
+                self._add_draw_point(st["press"])
+            ev.accept()
+            return True
+        return False
 
     def start_place_landmark(self):
         self._cancel_draw()
@@ -842,7 +1013,11 @@ class SectionPlate(QtWidgets.QWidget):
     def _cancel_draw(self):
         self._mode = None
         self._draw_pts = []
+        self._stroke = None
         self._draw_item.setData([], [])
+        if self._draw_start is not None:
+            self._draw_start.setData([])
+        self._no_pick_until = time.monotonic() + 0.4
         self._line_mode = None   # drawing a contour/landmark ends line placement
 
     def finish_contour(self):
@@ -861,12 +1036,13 @@ class SectionPlate(QtWidgets.QWidget):
             self._on_line_click(ev, pt)
             return
         if self._mode is None:
-            # Claude added 2026-10-22: a plain left-click (no modifiers, not a
-            # double-click, and not mid vertex-select / contour-move — those are
-            # consumed by the scene event filter) records the cursor's world
-            # position as a saved alignment pick.
+            # Claude added 2026-10-22: a click records the cursor's world position
+            # as a saved alignment pick. Changed 2026-10-28: now Option(Alt)-click
+            # only, so ordinary clicks (e.g. while starting to draw) leave no marks.
             if (ev.button() == QtCore.Qt.MouseButton.LeftButton and not ev.double()
-                    and not ev.modifiers() and self._moving is None
+                    and ev.modifiers() == QtCore.Qt.KeyboardModifier.AltModifier
+                    and self._moving is None
+                    and time.monotonic() > self._no_pick_until
                     and self.on_point_picked is not None):
                 world = section_mod.plane_to_world(
                     self._section, np.array([[pt.x(), pt.y()]]))[0]
@@ -896,6 +1072,8 @@ class SectionPlate(QtWidgets.QWidget):
         if self._lab is None or self._a is None:
             return
         pt = self.vb.mapSceneToView(pos)
+        if self._mode == "contour" and self._draw_pts and self._stroke is None:
+            self._update_draw(cursor=[pt.x(), pt.y()])      # rubber band to cursor
         if self._line_mode is not None:   # placing a line point: show its coords
             self._hover_line_readout(pt)
             return

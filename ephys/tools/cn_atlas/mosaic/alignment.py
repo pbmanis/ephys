@@ -300,6 +300,103 @@ class AlignmentController:
         v.addWidget(self.info)
         return w
 
+    # -- session save / restore ---------------------------------------------
+    def state(self) -> dict:
+        """Serializable stack: display settings + one record per slice. Each
+        slice points at its mosaic file and lists the images excluded from it."""
+        st = self.stack
+        entries = []
+        for e in st.entries:
+            entries.append({
+                "mosaic": str(e.asm.path), "name": e.name,
+                "excluded_images": [t.name for t in e.asm.tiles if not t.include],
+                "flip_ud": e.flip_ud, "rot_deg": e.rot_deg, "side": e.side,
+                "tx": e.tx, "ty": e.ty, "image_on_top": e.image_on_top,
+                "image_alpha": e.image_alpha, "visible": e.visible,
+                "center": list(e.center), "fiducials": e.fiducials,
+            })
+        return {
+            "thickness_um": st.thickness_um, "reverse_colors": st.reverse_colors,
+            "plane_preset": st.plane_preset, "fill_alpha": self.fill_alpha,
+            "show_outlines": self.show_outlines, "slabs_both": self.slabs_both,
+            "show_tissue": self.show_tissue, "tissue_threshold": self.tissue_threshold,
+            "netting_open_px": self.netting_open_px,
+            "thr_user_set": self._thr_user_set,
+            "current_row": self.slice_list.currentRow(),
+            "entries": entries,
+        }
+
+    def restore(self, st: dict, load_asm) -> int:
+        """Rebuild the stack from ``state()`` output. ``load_asm(path)`` returns an
+        AssembledMosaic (or None if unreadable); returns the number of slices restored."""
+        if not st:
+            return 0
+        self.stack.clear()
+        self._composite_cache.clear()
+        self._contour_cache.clear()
+        self.stack.thickness_um = float(st.get("thickness_um", self.stack.thickness_um))
+        self.stack.reverse_colors = bool(st.get("reverse_colors", False))
+        self.stack.plane_preset = st.get("plane_preset", self.stack.plane_preset)
+        self.fill_alpha = float(st.get("fill_alpha", self.fill_alpha))
+        self.show_outlines = bool(st.get("show_outlines", True))
+        self.slabs_both = bool(st.get("slabs_both", False))
+        self.show_tissue = bool(st.get("show_tissue", True))
+        self.tissue_threshold = float(st.get("tissue_threshold", self.tissue_threshold))
+        self.netting_open_px = int(st.get("netting_open_px", self.netting_open_px))
+        self._thr_user_set = bool(st.get("thr_user_set", True))
+
+        # push the display settings into the widgets without re-triggering handlers
+        for w, val in ((self.thick_spin, int(self.stack.thickness_um)),
+                       (self.fill_slider, int(self.fill_alpha * 100)),
+                       (self.thr_slider, int(self.tissue_threshold * 100)),
+                       (self.netting_spin, self.netting_open_px)):
+            w.blockSignals(True)
+            w.setValue(val)
+            w.blockSignals(False)
+        for w, val in ((self.reverse_cb, self.stack.reverse_colors),
+                       (self.outline_cb, self.show_outlines),
+                       (self.slabs_cb, self.slabs_both),
+                       (self.tissue_cb, self.show_tissue)):
+            w.blockSignals(True)
+            w.setChecked(val)
+            w.blockSignals(False)
+        if self.stack.plane_preset in PLANE_PRESETS:
+            self.plane_combo.blockSignals(True)
+            self.plane_combo.setCurrentText(self.stack.plane_preset)
+            self.plane_combo.blockSignals(False)
+
+        n = 0
+        for rec in st.get("entries", []):
+            asm = load_asm(rec.get("mosaic"))
+            if asm is None or not self._add_asm(asm):
+                continue
+            skip = set(rec.get("excluded_images", []))
+            for t in asm.tiles:
+                t.include = t.name not in skip
+            e = self.stack.entries[-1]
+            bb = self._raw_bbox(asm)
+            if bb is not None:
+                e.center = ((bb[0] + bb[1]) / 2.0, (bb[2] + bb[3]) / 2.0)
+            e.name = rec.get("name", e.name)
+            e.flip_ud = bool(rec.get("flip_ud", False))
+            e.rot_deg = float(rec.get("rot_deg", 0.0))
+            e.side = rec.get("side", "Right")
+            e.tx = float(rec.get("tx", 0.0))
+            e.ty = float(rec.get("ty", 0.0))
+            e.image_on_top = bool(rec.get("image_on_top", True))
+            e.image_alpha = float(rec.get("image_alpha", 1.0))
+            e.visible = bool(rec.get("visible", True))
+            e.fiducials = list(rec.get("fiducials", []))
+            n += 1
+        self._refresh_list()
+        row = int(st.get("current_row", -1))
+        if 0 <= row < len(self.stack.entries):
+            self.slice_list.setCurrentRow(row)
+        self._sync_slice_controls()
+        self._rebuild()
+        self.info.setText(f"Restored {n} slice(s) from the saved session.")
+        return n
+
     # -- adding slices ------------------------------------------------------
     def _included_tiles(self, asm) -> list:
         if hasattr(asm, "included_tiles"):

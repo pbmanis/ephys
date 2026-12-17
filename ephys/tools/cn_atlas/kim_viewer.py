@@ -19,6 +19,7 @@ from . import ground_truth as gt_mod
 from . import kim as kim_mod
 from . import muniak as muniak_mod
 from . import picked_points as picks_mod
+from . import preset_store
 from . import registration as reg_mod
 from . import render
 from . import section as section_mod
@@ -61,7 +62,7 @@ class KimViewer:
         self._oblique_section = None       # {n,u,v,mid} when resliced ⊥ the line
         self.on_section_visibility = None  # window-set callback(bool)
         self.gt = gt_mod.GroundTruth.load()   # adjunct ground-truth annotations
-        # Claude added 2026-10-22: cursor-picked alignment points (left-click).
+        # Claude added 2026-10-22: cursor-picked alignment points (Option-click).
         self.picks = picks_mod.PickedPoints.load()
         self._gt_items: list = []             # 3D GL items for ground truth
         self._built = False
@@ -177,9 +178,24 @@ class KimViewer:
         self.section_plate.set_coord_frames(
             frames, self.cfg.get("DefaultCoordFrame", "Kim-native"), bregma_set)
 
+    def _clear_picks(self):
+        n = len(self.picks.points)
+        if n == 0:
+            self.status.setText("There are no picks to clear.")
+            return
+        if QtWidgets.QMessageBox.question(
+                self.panel, "Clear picks", f"Delete all {n} saved pick(s)?"
+        ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.picks.clear()
+        self.picks.save()
+        if self.section_plate is not None:
+            self.section_plate.refresh_picks()
+        self.status.setText(f"Cleared {n} pick(s).")
+
     def _set_bregma_from_pick(self):
         if not self.picks.points:
-            self.status.setText("No picked point yet — left-click a slice first.")
+            self.status.setText("No picked point yet — Option-click a section first.")
             return
         world = self.picks.points[-1]["point"]
         self.cfg["KimBregmaWorld"] = [float(world[0]), float(world[1]), float(world[2])]
@@ -395,7 +411,28 @@ class KimViewer:
 
     # -- section / slicing --------------------------------------------------
     def _build_section_controls(self, form):
-        self.section_cb = QtWidgets.QCheckBox("Enable section")
+        # Claude added 2026-10-28: user presets (~/.ephys/Section alignment)
+        self.preset_combo = QtWidgets.QComboBox()
+        self.preset_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.setMinimumContentsLength(8)
+        self.preset_combo.setToolTip(
+            "Sectioning presets saved in ~/.ephys/Section alignment")
+        self.preset_combo.activated.connect(self._on_preset_chosen)
+        prow = QtWidgets.QHBoxLayout()
+        psave = QtWidgets.QPushButton("Save…")
+        psave.setToolTip("Save the current plane as a named preset")
+        psave.clicked.connect(self._on_preset_save)
+        pdel = QtWidgets.QPushButton("Delete")
+        pdel.clicked.connect(self._on_preset_delete)
+        prow.addWidget(psave)
+        prow.addWidget(pdel)
+        form.addWidget(QtWidgets.QLabel("<b>Preset</b>"))
+        form.addWidget(self.preset_combo)
+        form.addLayout(prow)
+        self._refresh_presets()
+
+        self.section_cb = QtWidgets.QCheckBox("Enable atlas sectioning")
         self.section_cb.toggled.connect(self._on_section_toggle)
         form.addWidget(self.section_cb)
 
@@ -446,6 +483,7 @@ class KimViewer:
         self.pos = StepSlider()
         self.pos.setRange(-7000, 7000)
         self.pos.setSingleStep(int(self.atlas.voxel_size))
+        self.pos.key_steps = (1, 10, 100)   # um: arrow / Cmd+arrow / Shift+arrow
         self.pos.valueChanged.connect(self._update_section)
         bl.addWidget(self.pos)
 
@@ -468,6 +506,15 @@ class KimViewer:
         self.bregma_btn = QtWidgets.QPushButton("Set bregma = last picked point")
         self.bregma_btn.clicked.connect(self._set_bregma_from_pick)
         bl.addWidget(self.bregma_btn)
+        # Claude added 2026-10-28: picks are made with Option(Alt)-click only
+        pick_help = QtWidgets.QLabel(
+            "Option-click the section to record a pick (green +).")
+        pick_help.setWordWrap(True)
+        bl.addWidget(pick_help)
+        self.clear_picks_btn = QtWidgets.QPushButton("Clear picks")
+        self.clear_picks_btn.setToolTip("Delete all saved alignment picks (green +)")
+        self.clear_picks_btn.clicked.connect(self._clear_picks)
+        bl.addWidget(self.clear_picks_btn)
 
         # --- oblique reslice from a drawn line ---
         bl.addWidget(QtWidgets.QLabel("<b>Oblique from line</b>"))
@@ -484,7 +531,7 @@ class KimViewer:
         self.line_reslice_btn.clicked.connect(self._on_reslice_orthogonal)
         bl.addWidget(self.line_reslice_btn)
         self.line_help = QtWidgets.QLabel(
-            "Draw a line on the slice and drag its endpoints, then 'Reslice ⊥ "
+            "Draw a line on the section and drag its endpoints, then 'Reslice ⊥ "
             "line' to cut perpendicular to it. The line also shows in 3D.")
         self.line_help.setWordWrap(True)
         bl.addWidget(self.line_help)
@@ -492,11 +539,140 @@ class KimViewer:
         box.setEnabled(False)
         self.section_box = box
         form.addWidget(box)
+
+        # Claude added 2026-10-28: save/restore the sectioning + mosaic alignment
+        # session beside the day data (callbacks are set by the window shell).
+        self.on_save_session = None
+        self.on_load_session = None
+        srow = QtWidgets.QHBoxLayout()
+        self.save_session_btn = QtWidgets.QPushButton("Save alignment session…")
+        self.save_session_btn.setToolTip(
+            "Save the atlas sectioning and the mosaic-importer alignment to the "
+            "day directory so it can be restored later.")
+        self.save_session_btn.clicked.connect(
+            lambda: self.on_save_session and self.on_save_session())
+        self.load_session_btn = QtWidgets.QPushButton("Load…")
+        self.load_session_btn.clicked.connect(
+            lambda: self.on_load_session and self.on_load_session())
+        srow.addWidget(self.save_session_btn, stretch=1)
+        srow.addWidget(self.load_session_btn)
+        bl.addLayout(srow)
         self._refresh_orient_labels()
         try:
             self._refresh_pos_range()
         except Exception:  # noqa: BLE001 - volume may be unavailable at build time
             pass
+
+    # -- sectioning presets -------------------------------------------------
+    _NO_PRESET = "— choose preset —"
+
+    def _refresh_presets(self, select: Optional[str] = None):
+        self.preset_combo.clear()
+        self.preset_combo.addItem(self._NO_PRESET)
+        self.preset_combo.addItems(preset_store.list_presets())
+        if select:
+            self.preset_combo.setCurrentText(select)
+
+    def _on_preset_chosen(self, idx: int):
+        name = self.preset_combo.itemText(idx)
+        if name == self._NO_PRESET:
+            return
+        st = preset_store.load_preset(name)
+        if st is None:
+            self.status.setText(f"Could not read preset '{name}'")
+            return
+        st["enabled"] = True            # a preset also turns on the section view
+        self.restore_section_state(st)
+        self.status.setText(f"Applied preset '{name}'")
+
+    def _on_preset_save(self):
+        name, ok = QtWidgets.QInputDialog.getText(
+            self.panel, "Save sectioning preset", "Preset name:",
+            text=self.preset_combo.currentText()
+            if self.preset_combo.currentIndex() > 0 else "")
+        name = name.strip()
+        if not ok or not name:
+            return
+        path = preset_store.save_preset(name, self.section_state())
+        self._refresh_presets(select=path.stem)
+        self.status.setText(f"Saved preset -> {path}")
+
+    def _on_preset_delete(self):
+        if self.preset_combo.currentIndex() <= 0:
+            return
+        name = self.preset_combo.currentText()
+        if QtWidgets.QMessageBox.question(
+                self.panel, "Delete preset", f"Delete preset '{name}'?"
+        ) == QtWidgets.QMessageBox.StandardButton.Yes:
+            preset_store.delete_preset(name)
+            self._refresh_presets()
+
+    # -- session save / restore ---------------------------------------------
+    def section_state(self) -> dict:
+        """Everything needed to recreate the current atlas sectioning."""
+        obl = self._oblique_section
+        plate = self.section_plate
+        return {
+            "enabled": self.section_cb.isChecked(),
+            "orientation": self.orient_combo.currentText(),
+            "tilt_u": self.tilt_u.value(), "tilt_v": self.tilt_v.value(),
+            "thickness": self.thick.value(), "position": self.pos.value(),
+            "show_outlines": self.outlines_cb.isChecked(),
+            "smooth_outlines": self.smooth_cb.isChecked(),
+            "clip_3d": self.clip_cb.isChecked(),
+            "bregma_world": (None if self.cfg.get("KimBregmaWorld") is None else
+                             [float(v) for v in self.cfg["KimBregmaWorld"]]),
+            "coord_frame": (plate.frame_combo.currentText() if plate is not None else None),
+            "oblique": (None if obl is None else
+                        {k: [float(x) for x in obl[k]] for k in ("n", "u", "v", "mid")}),
+            "line": (plate.line_state() if plate is not None else None),
+        }
+
+    def restore_section_state(self, st: dict):
+        """Re-apply a ``section_state()`` snapshot."""
+        if not st:
+            return
+        for w in (self.orient_combo, self.tilt_u, self.tilt_v, self.thick,
+                  self.outlines_cb, self.smooth_cb):
+            w.blockSignals(True)
+        if st.get("orientation") in section_mod.ORIENTATIONS:
+            self.orient_combo.setCurrentText(st["orientation"])
+        self.tilt_u.setValue(float(st.get("tilt_u", 0.0)))
+        self.tilt_v.setValue(float(st.get("tilt_v", 0.0)))
+        self.thick.setValue(int(st.get("thickness", self.thick.value())))
+        self.outlines_cb.setChecked(bool(st.get("show_outlines", True)))
+        self.smooth_cb.setChecked(bool(st.get("smooth_outlines", True)))
+        for w in (self.orient_combo, self.tilt_u, self.tilt_v, self.thick,
+                  self.outlines_cb, self.smooth_cb):
+            w.blockSignals(False)
+        self._oblique_section = None
+        self._refresh_orient_labels()
+
+        if st.get("bregma_world") is not None:
+            self.cfg["KimBregmaWorld"] = [float(v) for v in st["bregma_world"]]
+        self._push_coord_frames()
+        plate = self.section_plate
+        if plate is not None and st.get("coord_frame") in list(plate._frames.keys()):
+            plate.frame_combo.setCurrentText(st["coord_frame"])
+
+        enabled = bool(st.get("enabled", False))
+        self.section_cb.setChecked(enabled)
+        if not enabled:
+            self._refresh_pos_range()
+            self.pos.setValue(int(st.get("position", 0)))
+            return
+        if plate is not None:
+            plate.restore_line(st.get("line"))
+        obl = st.get("oblique")
+        if obl:
+            self._oblique_section = {k: np.asarray(obl[k], float)
+                                     for k in ("n", "u", "v", "mid")}
+        self._refresh_pos_range()
+        self.pos.blockSignals(True)
+        self.pos.setValue(int(st.get("position", 0)))
+        self.pos.blockSignals(False)
+        self._update_section(fit=True)
+        self.clip_cb.setChecked(bool(st.get("clip_3d", False)))
 
     def _refresh_orient_labels(self):
         o = section_mod.ORIENTATIONS[self.orient_combo.currentText()]
@@ -657,14 +833,14 @@ class KimViewer:
             return
         if self.section_plate is not None and self.section_plate.start_section_line():
             self.line_help.setText(
-                "Click the first point on the slice, double-click to lock it, "
+                "Click the first point on the section, double-click to lock it, "
                 "then scroll to another section and place the second point.")
 
     def _on_clear_section_line(self):
         if self.section_plate is not None:
             self.section_plate.clear_section_line()
         self._exit_oblique()
-        self.line_help.setText("Draw a line on the slice, then 'Reslice ⊥ line'.")
+        self.line_help.setText("Draw a line on the section, then 'Reslice ⊥ line'.")
 
     def _on_section_line_changed(self, w0, w1):
         """Plate reports the line endpoints in world coords. Either may be None
@@ -896,14 +1072,14 @@ class KimViewer:
         form.addWidget(obox)
 
     def _build_right_panel(self) -> QtWidgets.QWidget:
-        """Right-side panel: Section (slice) controls above Muniak hemisphere +
+        """Right-side panel: Atlas Sectioning controls above Muniak hemisphere +
         fine-tune placement, wrapped in a scroll area so it fits short screens."""
         content = QtWidgets.QWidget()
         rl = QtWidgets.QVBoxLayout(content)
         rl.setContentsMargins(0, 0, 0, 0)
 
-        # --- Section / slice (placed above the Muniak controls) ---
-        section_box = CollapsibleBox("Section (slice)", expanded=True)
+        # --- Atlas Sectioning (placed above the Muniak controls) ---
+        section_box = CollapsibleBox("Atlas Sectioning", expanded=True)
         self._build_section_controls(section_box)
         rl.addWidget(section_box)
 
@@ -1158,6 +1334,9 @@ class KimViewer:
         drow.addWidget(draw_btn)
         drow.addWidget(lmk_btn)
         form.addLayout(drow)
+        dellmk_btn = QtWidgets.QPushButton("Delete landmark…")
+        dellmk_btn.clicked.connect(self._gt_delete_landmark)
+        form.addWidget(dellmk_btn)
         copy_btn = QtWidgets.QPushButton("Copy nearby contour here")
         copy_btn.clicked.connect(self._gt_copy_here)
         form.addWidget(copy_btn)
@@ -1223,7 +1402,11 @@ class KimViewer:
         if not self.gt_show_cb.isChecked():
             self.gt_show_cb.setChecked(True)
         self.section_plate.start_draw_contour(region)
-        self.gt_help.setText("Click points on the plate; double-click (or right-click) to close.")
+        self.gt_help.setText(
+            "Click to add vertices, or press-and-drag to draw freehand (a single "
+            "drag closes the contour). Double-click, right-click, Enter or a click "
+            "on the first (white) vertex closes. Backspace removes the last vertex; "
+            "Esc cancels.")
 
     def _gt_add_landmark(self):
         if not self.section_cb.isChecked():
@@ -1233,6 +1416,46 @@ class KimViewer:
             self.gt_show_cb.setChecked(True)
         self.section_plate.start_place_landmark()
         self.gt_help.setText("Click a point on the plate to place a landmark.")
+
+    def _gt_delete_landmark(self):
+        lms = self.gt.landmarks
+        if not lms:
+            self.gt_help.setText("There are no landmarks to delete.")
+            return
+        labels = [f"{lm['name']}  (#{lm['id']}, ML={lm['point'][0] / 1000.0:.2f} "
+                  f"AP={lm['point'][1] / 1000.0:.2f} DV={lm['point'][2] / 1000.0:.2f} mm)"
+                  for lm in lms]
+        # Claude added 2026-10-28: ring the highlighted landmark on the plate as
+        # the selection changes, so the one being deleted is identifiable.
+        dlg = QtWidgets.QInputDialog(self.panel)
+        dlg.setWindowTitle("Delete landmark")
+        dlg.setComboBoxItems(labels)
+        dlg.setComboBoxEditable(False)
+        base = "Landmark (red ring on the plate):"
+
+        def show(idx: int):
+            if not 0 <= idx < len(lms) or self.section_plate is None:
+                return
+            on = self.section_plate.highlight_landmark(lms[idx]["point"])
+            dlg.setLabelText(base if on else
+                             base + "\n(not near this plane — scroll Position to find it)")
+
+        combo = dlg.findChild(QtWidgets.QComboBox)
+        if combo is not None:
+            combo.currentIndexChanged.connect(show)
+        show(0)
+        ok = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        choice = dlg.textValue()
+        if self.section_plate is not None:
+            self.section_plate.highlight_landmark(None)
+        if not ok:
+            return
+        lm = lms[labels.index(choice)]
+        self.gt.remove_landmark(lm["id"])
+        if self.section_plate is not None:
+            self.section_plate.refresh_gt()
+        self._refresh_gt_3d()
+        self.gt_help.setText(f"Deleted landmark '{lm['name']}' (Save to keep the change).")
 
     def _gt_contour_drawn(self, region, world):
         self.gt.add_contour(region, world, section_mod.section_descriptor(self._current_section()))
@@ -1252,7 +1475,7 @@ class KimViewer:
             self._refresh_gt_3d()
             self.gt_help.setText(f"Landmark '{name.strip()}' added.")
 
-    # Claude added 2026-10-22: a plain left-click on the plate records the
+    # Claude added 2026-10-22: an Option-click on the plate records the
     # cursor's world position as an alignment pick, saved to its own JSON store.
     def _point_picked(self, world):
         sec = self._current_section()

@@ -34,6 +34,7 @@ import numpy as np
 from ephys.datareaders import acq4_reader
 
 MOSAIC_EXT = ".mosaic"
+ALIGNED_MOSAIC_NAME = "aligned.mosaic"   # Claude added 2026-11-13: registered mosaic in the atlas output tree
 
 
 def _srt_affine(pos, scale, angle_deg: float) -> np.ndarray:
@@ -226,10 +227,27 @@ class AssembledMosaic:
         return self.marker_sets[0].name if self.marker_sets else None
 
 
-def find_mosaic_files(day_dir: Path) -> list:
-    """All ``.mosaic`` files under ``day_dir`` (day, slice, cell levels), sorted."""
+def find_mosaic_files(day_dir: Path, rawdatapath=None, atlasoutputpath=None) -> list:
+    """All ``.mosaic`` files under ``day_dir`` (day, slice, cell levels), sorted.
+
+    If ``rawdatapath`` and ``atlasoutputpath`` (from the experiment configuration)
+    are both given, the aligned mosaics for this day are appended; they are at
+    ``atlasoutputpath / <day_dir relative to rawdatapath> / <slice>/aligned.mosaic``.
+    """
     day_dir = Path(day_dir)
-    return sorted(day_dir.rglob(f"*{MOSAIC_EXT}"))
+    # return sorted(day_dir.rglob(f"*{MOSAIC_EXT}"))
+    # Claude added 2026-11-13: also find aligned.mosaic files in the dataset's atlas output folder
+    found = sorted(day_dir.rglob(f"*{MOSAIC_EXT}"))
+    if rawdatapath in (None, "", "None") or atlasoutputpath in (None, "", "None"):
+        return found
+    try:
+        rel = day_dir.relative_to(Path(rawdatapath))
+    except ValueError:  # day_dir is not under rawdatapath: no aligned counterpart
+        return found
+    aligned_day = Path(atlasoutputpath, rel)
+    if aligned_day.is_dir():
+        found += sorted(aligned_day.rglob(ALIGNED_MOSAIC_NAME))
+    return found
 
 
 class MosaicReader:
@@ -272,6 +290,9 @@ class MosaicReader:
         is_stack = arr.ndim == 3
         if arr.ndim == 3:            # .ma / z-stack -> max projection for display
             arr = arr.max(axis=0)
+        if suf == ".ma":
+            # Claude fixed 2026-11-13: MetaArray frames are [x, y]; transpose to (rows, cols) like the .tif images
+            arr = arr.T
         return np.asarray(arr, float), is_stack
 
     def _read_meta(self, path: Path) -> dict:
@@ -297,9 +318,14 @@ class MosaicReader:
         scale = list(tr.get("scale", (1.0, 1.0)))[:2] or [1.0, 1.0]
         angle = float(tr.get("angle", 0.0) or 0.0)
         # acq4 adds a per-image .index userTransform position when set (getImage)
-        iut = (meta.get("userTransform", {}) or {}).get("pos", (0.0, 0.0))
-        if tuple(iut[:2]) != (0.0, 0.0):
-            pos = [pos[0] + iut[0], pos[1] + iut[1]]
+        # iut = (meta.get("userTransform", {}) or {}).get("pos", (0.0, 0.0))
+        # if tuple(iut[:2]) != (0.0, 0.0):
+        #     pos = [pos[0] + iut[0], pos[1] + iut[1]]
+        # Claude fixed 2026-11-13: the .mosaic item's userTransform replaces the .index one (acq4), so only use the .index pos when the item has none
+        if not item.get("userTransform"):
+            iut = (meta.get("userTransform", {}) or {}).get("pos", (0.0, 0.0))
+            if tuple(iut[:2]) != (0.0, 0.0):
+                pos = [pos[0] + iut[0], pos[1] + iut[1]]
         base = _srt_affine(pos, scale, angle)
         # mosaic-item userTransform applied on top (usually identity)
         ut = item.get("userTransform", {}) or {}

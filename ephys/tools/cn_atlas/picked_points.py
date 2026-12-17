@@ -1,7 +1,7 @@
 # Claude added 2026-10-22: dedicated store for cursor-picked alignment points.
 """User-picked points on section plates (adjunct for alignment).
 
-A left-click on a section plate (when not drawing a fiducial line, contour, or
+An Option/Alt-click on a section plate (when not drawing a fiducial line, contour, or
 landmark) records the 3D world position of the cursor here. These points are
 kept separate from ground-truth landmarks and fiducial lines; they are intended
 to seed later image/atlas alignment. Each point stores the world coordinate
