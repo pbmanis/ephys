@@ -98,13 +98,53 @@ def get_configuration(configfile: Union[str, Path, None] = None, check_completen
                 raise ValueError(
                     f"        Required directory key '{dirkey}' not found in dataset '{dataset}'"
                 )
-            
+        # Claude added 2026-11-13: atlasoutputpath (this dataset's own folder in the aligned.mosaic
+        # atlas tree) is required in every dataset, but may be empty (None or ""); if set, it must exist.
+        # if "atlasoutputpath" not in experiments[dataset].keys():
+        #     raise ValueError(
+        #         f"        Required directory key 'atlasoutputpath' not found in dataset '{dataset}' (set it to None if not used)"
+        #     )
+        # atlaspath = experiments[dataset]["atlasoutputpath"]
+        # if atlaspath in (None, "", "None"):
+        #     CP("y", f"       'atlasoutputpath' for dataset '{dataset}' is not set")
+        # elif not Path(atlaspath).is_dir():
+        #     raise FileNotFoundError(
+        #         f"        Directory '{atlaspath!s}' for key 'atlasoutputpath' in dataset '{dataset}' not found"
+        #     )
+        # else:
+        #     CP("g", f"       Directory '{atlaspath!s}' for key 'atlasoutputpath' in dataset '{dataset}' found")
+        # Claude fixed 2026-11-14: key renamed to atlas_output_directory, a folder name under
+        # analyzeddatapath/directory; required in every dataset, but may be None or "".
+        if "atlas_output_directory" not in experiments[dataset].keys():
+            raise ValueError(
+                f"        Required key 'atlas_output_directory' not found in dataset '{dataset}' (set it to None if not used)"
+            )
+        atlaspath = atlas_output_path(experiments[dataset])
+        if atlaspath is None:
+            CP("y", f"       'atlas_output_directory' for dataset '{dataset}' is not set")
+        elif not atlaspath.is_dir():
+            CP("y", f"       Atlas output folder '{atlaspath!s}' for dataset '{dataset}' does not exist (yet)")
+        else:
+            CP("g", f"       Atlas output folder '{atlaspath!s}' for dataset '{dataset}' found")
+
 
     if check_completeness:
         retrieve_standard_values(experiments, datasets)
         validate_configuration(experiments, datasets)
     # print("Datasets: ", datasets)  # pretty print this later
     return datasets, experiments
+
+# Claude added 2026-11-14: a dataset's atlas output folder (aligned.mosaic tree) is
+# analyzeddatapath / directory / atlas_output_directory, like the other per-dataset files.
+def atlas_output_path(experiment: dict) -> Union[Path, None]:
+    """Full path of the dataset's atlas output folder, or None if atlas_output_directory is not set."""
+    atlasdir = experiment.get("atlas_output_directory")
+    if atlasdir in (None, "", "None"):
+        return None
+    directory = experiment.get("directory")
+    if directory in (None, "", "None"):
+        return Path(experiment["analyzeddatapath"], atlasdir)
+    return Path(experiment["analyzeddatapath"], directory, atlasdir)
 
 def retrieve_standard_values(experiments, datasets):
     """retrieve_standard_values : retrieve standard values for the configuration file.
